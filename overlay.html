@@ -25,6 +25,9 @@ html,body{margin:0;height:100%;overflow:hidden;background:transparent;font-famil
 #result:empty{display:none}
 body.edit #log:empty::after{content:"Esperando mensajes… agregá un canal en Livelux";color:#8b949e;margin:auto;text-align:center}
 #panel{display:none}
+.ava{width:1.5em;height:1.5em;border-radius:50%;object-fit:cover}.who small.plat{font-weight:800}
+#pin{position:absolute;display:none;max-width:60%;transform:translateX(-50%);padding:.5em .9em;border-radius:.6em;border:2px solid #5ae285;background:#121417ee;font-weight:700;text-align:center;overflow-wrap:anywhere}
+body.edit #pin{cursor:move;touch-action:none;outline:2px dashed #5ae285}
 body.edit{background:#111418;display:flex;flex-direction:column}
 body.edit #stage{position:relative;inset:auto;flex:none;align-self:center;margin:8px auto;background:repeating-conic-gradient(#2a2f36 0 25%,#20242a 0 50%) 0 0/28px 28px;touch-action:none}
 body.edit #chat,body.edit #wheel{outline:2px dashed #5ae285;cursor:move;touch-action:none;user-select:none}
@@ -36,6 +39,7 @@ body.edit #panel{display:flex;flex-wrap:wrap;gap:10px;padding:8px 12px;overflow:
 #note,#muted{width:100%;text-align:center;color:#ffb454}#muted button{margin:3px;padding:4px 10px}#words{font:inherit;padding:7px;width:190px;background:#1c2228;color:#e8eaed;border:1px solid #3d5046;border-radius:8px}#muted{color:#aab2bd}
 </style></head><body>
 <div id="stage">
+  <div id="pin"></div>
   <div id="chat"><div id="head">CHAT   /   TODOS</div><div id="log"></div><div class="grip"></div></div>
   <div id="wheel"><canvas width="700" height="700"></canvas><div id="result"></div><div class="grip"></div></div>
 </div>
@@ -60,7 +64,7 @@ body.edit #panel{display:flex;flex-wrap:wrap;gap:10px;padding:8px 12px;overflow:
 const $=s=>document.querySelector(s), edit=location.pathname==="/mover";
 const code=new URLSearchParams(location.search).get("code");
 const stage=$("#stage"), chat=$("#chat"), wheel=$("#wheel"), ctx=$("canvas").getContext("2d");
-let celebrated=0, drawn="", L=null, last=0, busy=false, holding=false, saveTimer=0, spin={id:0,names:[],winner:-1}, spinAt=0;
+let look={theme:"Oscuro",font:"Segoe UI",names:"Color"}, celebrated=0, drawn="", L=null, last=0, busy=false, holding=false, saveTimer=0, spin={id:0,names:[],winner:-1}, spinAt=0;
 if(edit)document.body.classList.add("edit");
 
 function scale(){return Math.min(stage.clientWidth,stage.clientHeight)/1080}
@@ -73,10 +77,11 @@ function fit(){
 function place(){
   if(!L)return;
   Object.assign(chat.style,{left:L.cx+"%",top:L.cy+"%",width:L.cw+"%",height:L.ch+"%",
-    fontSize:Math.max(8,L.cf*scale())+"px",background:`rgba(18,20,23,${L.cb/100})`,
+    fontSize:Math.max(8,L.cf*scale())+"px",background:`rgba(${(SKIN[look.theme]||SKIN.Oscuro)[0]},${L.cb/100})`,
     display:L.co||edit?"flex":"none",opacity:L.co?1:.35});
   chat.classList.toggle("clear",L.cb<60);
   $("#head").style.display=L.hd?"block":"none";
+  Object.assign($("#pin").style,{left:L.px+"%",top:L.py+"%",fontSize:Math.max(9,L.cf*scale())+"px"});
   const size=L.ws/100*Math.min(stage.clientWidth,stage.clientHeight);
   Object.assign(wheel.style,{width:size+"px",height:size+"px",
     left:clamp(L.wx/100*stage.clientWidth-size/2,0,stage.clientWidth-size)+"px",
@@ -104,7 +109,12 @@ function add(m){
   }
   const row=document.createElement("div"); row.className="m"; row.born=Date.now(); row.data=m;
   const who=document.createElement("div"); who.className="who"; who.style.color=m.c;
-  const name=document.createElement("span"); name.textContent=`[${m.p}] ${m.u}`; who.append(name);
+  if(m.a&&m.a.startsWith("https://")){const face=new Image();face.className="ava";face.referrerPolicy="no-referrer";face.src=m.a;who.append(face)}
+  const plat=document.createElement("small");plat.className="plat";plat.textContent=m.p==="YT"?"▶":m.p==="KICK"?"K":"TW";
+  plat.style.background=m.p==="YT"?"#ff0033":m.p==="KICK"?"#2bb741":"#9146ff";
+  const name=document.createElement("span");name.textContent=look.names==="Mayúsculas"?m.u.toUpperCase():m.u;
+  if(look.names==="Pastilla"){name.style.cssText=`background:${m.c};color:#fff;border-radius:.4em;padding:0 .4em;text-shadow:none`}
+  who.append(plat,name);
   for(const [type,count] of m.b||[]){
     const badge=document.createElement("small"), style=BADGES[type]||["◆","#4a5563"];
     badge.textContent=style[0]+(count&&(type==="subscriber"||type==="sub_gifter")?count:""); badge.style.background=style[1];
@@ -185,6 +195,7 @@ async function poll(){
     const s=await r.json();
     if(!holding&&!saveTimer){L=s.layout;if(edit)for(const k of ["cf","cb","wm","cd"])$("#"+k).value=L[k];if(edit){$("#co").checked=!!L.co;$("#hd").checked=!!L.hd}place()}
     if(s.last<last){$("#log").replaceChildren();spin={id:0,names:[],winner:-1};drawn=""}  // Livelux se reinició
+    dress(s.style,s.pin); if(L)place();
     s.messages.forEach(add); last=s.last;
     showMuted(s.muted);
     if(edit&&!filterTimer&&document.activeElement!==$("#words")){$("#bots").checked=!!s.filters.bots;$("#cmd").checked=!!s.filters.cmd;$("#words").value=s.filters.words}
@@ -216,6 +227,17 @@ function saveFilters(){
 }
 for(const k of ["bots","cmd","words"])$("#"+k).addEventListener("input",saveFilters);
 $("#clear").onclick=()=>fetch("/clear?code="+code,{method:"POST"});
+const SKIN={Oscuro:["18,20,23","#ecedf0","#1c1e22","#5ae285"],Claro:["255,255,255","#1f2328","#f1f3f5","#0f9d58"],
+  Violeta:["23,18,38","#f1ecff","#241b3d","#b491ff"],"Neón":["5,10,18","#e6fbff","#0c1626","#00e5ff"]};
+function dress(style,pin){
+  look=style; const [bg,fg,head,accent]=SKIN[look.theme]||SKIN.Oscuro;
+  chat.style.fontFamily=`"${look.font}",sans-serif`; $("#head").style.background=head; $("#head").style.color=accent;
+  let rule=$("#skin"); if(!rule){rule=document.createElement("style");rule.id="skin";document.head.append(rule)}
+  rule.textContent=`.text{color:${fg}}`;
+  const box=$("#pin"); box.style.display=pin||edit?"block":"none";
+  box.textContent=pin?`📌 ${pin.u}: ${pin.s.filter(p=>p[0]==="t").map(p=>p[1]).join("")}`:"📌 Acá va el mensaje fijado";
+  box.style.fontFamily=chat.style.fontFamily; box.style.borderColor=accent; box.style.background=`rgb(${bg})`; box.style.color=fg;
+}
 function save(){
   place(); clearTimeout(saveTimer);
   saveTimer=setTimeout(async()=>{
@@ -238,6 +260,7 @@ function drag(element,move){
 }
 drag(chat,(s,dx,dy)=>{L.cx=clamp(s.cx+dx,0,Math.min(95,100-L.cw));L.cy=clamp(s.cy+dy,0,Math.min(95,100-L.ch))});
 drag(chat.querySelector(".grip"),(s,dx,dy)=>{L.cw=clamp(s.cw+dx,10,100-L.cx);L.ch=clamp(s.ch+dy,8,100-L.cy)});
+drag($("#pin"),(s,dx,dy)=>{L.px=clamp(s.px+dx,0,100);L.py=clamp(s.py+dy,0,90)});
 drag(wheel,(s,dx,dy)=>{L.wx=clamp(s.wx+dx,0,100);L.wy=clamp(s.wy+dy,0,100)});
 drag(wheel.querySelector(".grip"),(s,dx,dy)=>{
   const pixels=Math.max(dx*stage.clientWidth,dy*stage.clientHeight)/100;

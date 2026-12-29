@@ -1,16 +1,16 @@
 """Livelux: chat de Twitch, YouTube y Kick con overlay, ruleta y voz."""
-import asyncio, base64, ctypes, hashlib, io, http.server, json, math, os, queue, random, re, secrets, socket, ssl
+import asyncio, base64, concurrent.futures, subprocess, webbrowser, ctypes, hashlib, io, http.server, json, math, os, queue, random, re, secrets, socket, ssl
 import sys, tempfile, threading, time, urllib.parse, urllib.request
 import tkinter as tk
 
 APP, AUTHOR, PORT = 'Livelux', 'Luciano-D14', 8720
-VERSION, REPO = '1.0', 'Luciano-D14/Livelux'      # subir VERSION en cada publicación
+VERSION, REPO = '1.1', 'Luciano-D14/Livelux'      # subir VERSION en cada publicación
 BASE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 AGENT = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0 Safari/537.36',
          'Accept-Language': 'en-US,en;q=0.9', 'Cookie': 'SOCS=CAI'}
 BOTS = {'nightbot', 'streamelements', 'streamlabs', 'moobot', 'fossabot', 'botrix', 'kickbot'}
-LAYOUT = dict(cx=2, cy=40, cw=28, ch=56, cf=30, cb=100, co=1, wx=50, wy=50, ws=60, wm=0, hd=1, cd=0)
+LAYOUT = dict(cx=2, cy=40, cw=28, ch=56, cf=30, cb=100, co=1, wx=50, wy=50, ws=60, wm=0, hd=1, cd=0, px=50, py=4)
 
 
 local = threading.local()      # canal que sigue cada hilo
@@ -49,6 +49,7 @@ class State:
     def __init__(self):
         self.lock = threading.RLock()
         self.cfg = {'code': secrets.token_hex(4), 'channels': [], 'layout': dict(LAYOUT),
+                    'admin': secrets.token_hex(8), 'theme': 'Oscuro', 'font': 'Segoe UI', 'names': 'Color',
                     'muted': [], 'bots': 1, 'cmd': 1, 'words': '', 'voice': 0}
         try:
             with open(os.path.join(DATA, 'config.json'), encoding='utf-8') as f:
@@ -56,6 +57,8 @@ class State:
         except (OSError, ValueError):
             pass
         self.messages, self.last, self.people = [], 0, {}
+        self.pinned, self.avatars, self.tunnel, self.public = None, {}, None, ''
+        self.pool = concurrent.futures.ThreadPoolExecutor(2)
         self.spin = {'id': 0, 'winner': -1, 'names': [], 'at': 0}
         self.screen, self.speech = queue.Queue(), queue.Queue(maxsize=4)
 
@@ -68,9 +71,11 @@ class State:
     def push(self, item):
         with self.lock:
             self.last += 1
-            self.messages = (self.messages + [dict(item, n=self.last)])[-60:]
+            item = dict(item, n=self.last)
+            self.messages = (self.messages + [item])[-60:]
+            return item
 
-    def message(self, platform, user, text, color='#b491ff', mid='', uid='', parts=None, badges=()):
+    def message(self, platform, user, text, color='#b491ff', mid='', uid='', parts=None, badges=(), photo=''):
         key = f'{platform}:{user}'
         words = [w.strip().lower() for w in self.cfg['words'].split(',') if w.strip()]
         if ((self.cfg['cmd'] and text.startswith('!')) or (self.cfg['bots'] and user.lower() in BOTS)
@@ -78,13 +83,38 @@ class State:
             return
         self.people[key] = time.time()
         item = dict(p=platform, u=user, c=color, id=mid, uid=uid, b=list(badges),
-                    s=add_7tv(parts or [['t', text]]))
-        self.push(item)
+                    s=add_7tv(parts or [['t', text]]), a=photo or self.avatar(platform, user))
+        item = self.push(item)
         self.screen.put(dict(item, channel=getattr(local, 'channel', '')))
         if self.cfg['voice'] and key not in self.cfg['muted']:
             if self.speech.full():
                 self.speech.get_nowait()
             self.speech.put((key, f'{user} dice: {re.sub(r"https?://[^ ]+", "enlace", text)[:250]}'))
+
+    def avatar(self, platform, user):
+        """Foto de Twitch o Kick: se busca aparte y aparece desde el mensaje siguiente."""
+        key = f'{platform}:{user}'.lower()
+        if platform in ('TW', 'KICK') and key not in self.avatars:
+            self.avatars[key] = ''
+            self.pool.submit(self.lookup, platform, user.lower(), key)
+        return self.avatars.get(key, '')
+
+    def lookup(self, platform, user, key):
+        try:
+            if platform == 'TW':
+                url = web(f'https://decapi.me/twitch/avatar/{urllib.parse.quote(user)}').strip()
+            else:
+                from curl_cffi import requests
+                url = requests.get(f'https://kick.com/api/v2/channels/{user}', impersonate='chrome',
+                                   timeout=10).json()['user']['profile_pic']
+            if url and url.startswith('https://'):
+                self.avatars[key] = url
+        except Exception:
+            pass
+
+    def pin(self, item):
+        self.pinned = item and {k: item[k] for k in ('p', 'u', 'c', 's')}
+        self.screen.put(('pin', self.pinned))
 
     def remove(self, platform, mid='', uid=''):
         with self.lock:
@@ -205,7 +235,12 @@ def youtube(state, target, alive):
             icons = {'OWNER': 'broadcaster', 'MODERATOR': 'moderator', 'VERIFIED': 'verified'}
             badges = [[icons[i], 0] for i in find(item.get('authorBadges', []), 'iconType') if i in icons]
             state.message('YT', item['authorName']['simpleText'], text, '#ff5c5c',
-                          item.get('id', ''), item.get('authorExternalChannelId', ''), parts, badges)
+                          item.get('id', ''), item.get('authorExternalChannelId', ''), parts, badges,
+                          item.get('authorPhoto', {}).get('thumbnails', [{}])[-1].get('url', ''))
+        for banner in find(data, 'liveChatBannerRenderer'):
+            for item in find(banner, 'liveChatTextMessageRenderer'):
+                state.pin({'p': 'YT', 'u': item['authorName']['simpleText'], 'c': '#ff5c5c', 's': [['t',
+                           ''.join(r.get('text', '') for r in item['message']['runs'])]]})
         for gone in find(data, 'markChatItemAsDeletedAction'):
             state.remove('YT', mid=gone.get('targetItemId', ''))
         following = next((c for c in find(data, 'continuation') if isinstance(c, str)), None)
@@ -233,6 +268,12 @@ def kick(state, target, alive):
             event = packet.get('event', '')
             if event == 'pusher:ping':
                 ws.send('{"event":"pusher:pong","data":{}}')
+            elif event.endswith('PinnedMessageCreatedEvent'):
+                m = json.loads(packet['data'])['message']
+                state.pin({'p': 'KICK', 'u': m['sender']['username'], 'c': '#41d291',
+                           's': [['t', re.sub(r'\[emote:\d+:([^\]]*)\]', r'\1', m['content'])]]})
+            elif event.endswith('PinnedMessageDeletedEvent'):
+                state.pin(None)
             elif event.endswith('ChatMessageEvent'):
                 m = json.loads(packet['data'])
                 text = re.sub(r'\[emote:\d+:([^\]]*)\]', r'\1', m['content'])
@@ -296,7 +337,9 @@ def serve(state):
         def query(self):
             url = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(url.query))
-            return url.path, q, q.get('code') == state.cfg['code']
+            code, internet = q.get('code'), 'Cf-Connecting-IP' in self.headers
+            admin = code == state.cfg['admin'] and url.path in ('/admin', '/state', '/pin', '/unpin', '/clear', '/spin')
+            return url.path, q, admin or (code == state.cfg['code'] and not internet)
 
         def do_GET(self):
             path, q, ok = self.query()
@@ -304,10 +347,13 @@ def serve(state):
                 return self.reply(403)
             if path in ('/overlay', '/mover'):
                 return self.reply(200, page, 'text/html')
+            if path == '/admin':
+                return self.reply(200, ADMIN, 'text/html')
             with state.lock:
                 c, after = state.cfg, int(q.get('after') or 0)
                 after = 0 if after > state.last else after
-                data = {'layout': c['layout'], 'muted': c['muted'], 'last': state.last,
+                data = {'pin': state.pinned, 'style': {k: c[k] for k in ('theme', 'font', 'names')},
+                        'layout': c['layout'], 'muted': c['muted'], 'last': state.last,
                         'filters': {k: c[k] for k in ('bots', 'cmd', 'words')},
                         'messages': [m for m in state.messages if m['n'] > after],
                         'spin': dict(state.spin, age=int((time.time() - state.spin['at']) * 1000))}
@@ -331,6 +377,10 @@ def serve(state):
                     c['muted'] = []
                 elif path == '/unmute':
                     c['muted'] = [k for k in c['muted'] if k != urllib.parse.unquote(body)]
+                elif path == '/pin':
+                    state.pin(next((m for m in state.messages if str(m['n']) == body and 'u' in m), None))
+                elif path == '/unpin':
+                    state.pin(None)
                 elif path == '/spin':
                     state.roll()
                 elif path == '/clear':
@@ -381,12 +431,58 @@ def lan_ip():
             return '127.0.0.1'
 
 
-BG, PANEL, SIDE, GREEN, TEXT, KEY = '#121417', '#1c1e22', '#181a1e', '#5ae285', '#ecedf0', '#ff00ff'
+KEY = '#ff00ff'
+THEMES = {'Oscuro': ('#121417', '#1c1e22', '#181a1e', '#5ae285', '#ecedf0'),
+          'Claro': ('#ffffff', '#f1f3f5', '#e9ecef', '#0f9d58', '#1f2328'),
+          'Violeta': ('#171226', '#241b3d', '#1e1733', '#b491ff', '#f1ecff'),
+          'Neón': ('#050a12', '#0c1626', '#09111d', '#00e5ff', '#e6fbff')}
+FONTS = ['Segoe UI', 'Consolas', 'Georgia', 'Comic Sans MS', 'Trebuchet MS']
+CHIP = {'TW': ('TW', '#9146ff'), 'YT': ('▶', '#ff0033'), 'KICK': ('K', '#2bb741')}
+ADMIN = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Admin</title>
+<style>body{margin:0;background:#121417;color:#eee;font:15px system-ui}header{position:sticky;top:0;background:#1c1e22;padding:8px}
+button{padding:7px 12px;margin:2px;border:0;border-radius:8px;background:#2b3631;color:#eee}div.m{padding:6px 10px;border-bottom:1px solid #222}</style>
+<header><button data-a=unpin>Quitar fijado</button><button data-a=clear>Limpiar chat</button><button data-a=spin>Girar ruleta</button></header><main></main>
+<script>const code=new URLSearchParams(location.search).get("code"),box=document.querySelector("main");let last=0;
+const send=(a,body)=>fetch(`/${a}?code=${code}`,{method:"POST",body});
+document.querySelectorAll("[data-a]").forEach(b=>b.onclick=()=>send(b.dataset.a));
+async function poll(){try{const s=await(await fetch(`/state?code=${code}&after=${last}`)).json();if(s.last<last)box.textContent="";last=s.last;
+for(const m of s.messages){if(m.wipe){box.textContent="";continue}if(!m.u)continue;const d=document.createElement("div");d.className="m";
+const b=document.createElement("button");b.textContent="📌";b.onclick=()=>send("pin",String(m.n));
+d.append(b,`[${m.p}] ${m.u}: `+m.s.filter(p=>p[0]=="t").map(p=>p[1]).join(""));box.prepend(d)}
+while(box.children.length>80)box.lastChild.remove()}catch(e){}setTimeout(poll,1000)}poll()</script>""".encode()
+
+
+def apply_theme(name):
+    global BG, PANEL, SIDE, GREEN, TEXT
+    BG, PANEL, SIDE, GREEN, TEXT = THEMES.get(name, THEMES['Oscuro'])
+
+
+apply_theme('Oscuro')
+
+
+def share(state):
+    """Publica SOLO la página de admins en internet con un túnel de Cloudflare."""
+    exe = os.path.join(DATA, 'cloudflared.exe' if os.name == 'nt' else 'cloudflared')
+    try:
+        if not os.path.exists(exe):
+            urllib.request.urlretrieve('https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe', exe + '.part')
+            os.replace(exe + '.part', exe)
+        state.tunnel = subprocess.Popen([exe, 'tunnel', '--url', f'http://127.0.0.1:{PORT}'], stderr=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, text=True,
+                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        for line in state.tunnel.stderr:    # hay que seguir leyendo para que no se trabe
+            if found := re.search(r'https://[\w-]+\.trycloudflare\.com', line):
+                state.public = found[0]
+                state.screen.put('Link para admins listo: abrí Overlay y copialo.')
+    except OSError as error:
+        state.screen.put(f'No se pudo compartir: {error}')
+    state.tunnel, state.public = None, ''
 VOICES = ['es-AR-ElenaNeural', 'es-AR-TomasNeural', 'es-MX-DaliaNeural', 'es-MX-JorgeNeural',
           'es-ES-ElviraNeural', 'es-ES-AlvaroNeural']
 
 
-def button(parent, text, command, bg=PANEL, fg=TEXT):
+def button(parent, text, command, bg=None, fg=None):
+    bg, fg = bg or PANEL, fg or TEXT         # los colores del tema actual
     return tk.Button(parent, text=text, command=command, bg=bg, fg=fg, relief='flat', bd=0,
                      activebackground=GREEN, padx=10, pady=4, cursor='hand2')
 
@@ -482,6 +578,17 @@ class Window:
     def __init__(self, root, state):
         self.root, self.state, self.view, self.history = root, state, '', []
         self.images, self.wanted, self.plain = {}, queue.Queue(), False
+        threading.Thread(target=self.download, daemon=True).start()
+        self.build()
+
+    def build(self):
+        root, state = self.root, self.state
+        apply_theme(state.cfg['theme'])
+        for child in root.winfo_children():
+            if not isinstance(child, tk.Toplevel):
+                child.destroy()
+        root.configure(bg=BG)
+        self.plain = False
         self.side = tk.Frame(root, bg=SIDE, width=150)
         self.side.pack(side='left', fill='y'); self.side.pack_propagate(False)
         main = tk.Frame(root, bg=BG); main.pack(side='left', fill='both', expand=True)
@@ -492,8 +599,11 @@ class Window:
         button(row, '+ Agregar canal', self.add, GREEN, BG).pack(side='left', padx=4)
         button(row, 'Ruleta', self.wheel, SIDE).pack(side='left', padx=4)
         button(row, 'Ajustes', self.settings, SIDE).pack(side='left')
+        button(row, 'Overlay', self.overlay, SIDE).pack(side='left', padx=4)
         self.head.pack(fill='x')
-        self.log = tk.Text(main, bg=BG, fg=TEXT, wrap='word', bd=0, padx=14, font=('Segoe UI', state.cfg.get('size', 11)),
+        self.banner = tk.Label(main, bg=SIDE, fg=TEXT, anchor='w', padx=12, pady=6, wraplength=520, justify='left')
+        self.banner.bind('<Button-1>', lambda e: state.pin(None))
+        self.log = tk.Text(main, bg=BG, fg=TEXT, wrap='word', bd=0, padx=14, font=(state.cfg['font'], state.cfg.get('size', 11)),
                            highlightthickness=0, state='disabled')
         self.log.pack(fill='both', expand=True)
         root.bind('<F8>', lambda e: self.chat_only())
@@ -502,8 +612,49 @@ class Window:
         root.bind('<Control-minus>', lambda e: self.resize(-2))
         root.bind('<F7>', lambda e: self.wheel())
         self.log.bind('<Button-3>', self.menu)
-        threading.Thread(target=self.download, daemon=True).start()
         self.tabs()
+        self.show_pin(state.pinned)
+
+    def show_pin(self, pin):
+        if pin:
+            text = ''.join(v for k, v in pin['s'] if k == 't')
+            self.banner.config(text=f"📌 {pin['u']}: {text}   (clic para quitar)")
+            self.banner.pack(fill='x', before=self.log)
+        else:
+            self.banner.pack_forget()
+
+    def overlay(self):
+        box = tk.Toplevel(self.root, bg=BG, padx=16, pady=12); box.title('Overlay')
+        code, admin = self.state.cfg['code'], self.state.cfg['admin']
+
+        def row(label, url):
+            tk.Label(box, text=label, bg=BG, fg=TEXT).pack(anchor='w')
+            line = tk.Frame(box, bg=BG); line.pack(fill='x', pady=(0, 8))
+            entry = tk.Entry(line, width=52); entry.insert(0, url); entry.config(state='readonly'); entry.pack(side='left')
+
+            def copy():
+                self.root.clipboard_clear(); self.root.clipboard_append(url)
+            button(line, 'Copiar', copy).pack(side='left', padx=4)
+
+        row('OBS (fuente Navegador, 1920 x 1080)', f'http://127.0.0.1:{PORT}/overlay?code={code}')
+        row('Acomodar desde el celu (mismo Wi-Fi)', f'http://{lan_ip()}:{PORT}/mover?code={code}')
+        row('Admins en tu casa', f'http://{lan_ip()}:{PORT}/admin?code={admin}')
+        if self.state.public:
+            row('Admins por internet (compartí solo con ellos)', f'{self.state.public}/admin?code={admin}')
+
+        def online():
+            from tkinter import messagebox
+            if not self.state.tunnel and messagebox.askyesno(APP, 'Se publica la página de admins en internet usando '
+                    'Cloudflare (la primera vez descarga cloudflared, de su GitHub oficial). ¿Seguir?', parent=box):
+                threading.Thread(target=share, args=(self.state,), daemon=True).start()
+                box.destroy()
+        button(box, 'Compartir con admins por internet', online, GREEN, BG).pack(fill='x', pady=2)
+        button(box, 'Abrir el editor', lambda: webbrowser.open(f'http://127.0.0.1:{PORT}/mover?code={code}')).pack(fill='x')
+
+    def pin_here(self, event):
+        for tag in self.log.tag_names(f'@{event.x},{event.y}'):
+            if tag.startswith('n') and tag[1:].isdigit():
+                self.state.pin(next((i for i in self.history if isinstance(i, dict) and i['n'] == int(tag[1:])), None))
 
     def transparent(self):
         self.log.config(bg=KEY if self.log['bg'] == BG else BG)
@@ -511,7 +662,7 @@ class Window:
     def resize(self, step):
         size = max(9, min(28, self.state.cfg.get('size', 11) + step))
         self.state.cfg['size'] = size; self.state.save()
-        self.log.config(font=('Segoe UI', size)); self.images.clear(); self.show(self.view)
+        self.log.config(font=(self.state.cfg['font'], size)); self.images.clear(); self.show(self.view)
 
     def action(self, key):
         state, cfg = self.state, self.state.cfg
@@ -541,6 +692,8 @@ class Window:
                                ('Ver ruleta  (F7)', self.wheel), ('Copiar link OBS', lambda: self.copy('/overlay', '127.0.0.1')),
                                ('Copiar link celu', lambda: self.copy('/mover', lan_ip())), (None, None)):
             m.add_command(label=label, command=command) if label else m.add_separator()
+        m.add_command(label='📌 Fijar este mensaje', command=lambda: self.pin_here(event))
+        m.add_separator()
         for key, label in KEYS.items():
             m.add_command(label=f'{label}  (Ctrl+Alt+{key})', command=lambda k=key: self.action(k))
         m.tk_popup(event.x_root, event.y_root)
@@ -587,7 +740,7 @@ class Window:
             kind, _, name = channel.partition(':')
             label = {'twitch': 'TW ', 'youtube': 'YT ', 'kick': ''}.get(kind, '') + name.split(':')[0] or 'TODOS'
             chosen = channel == self.view
-            button(row, label[:14], lambda c=channel: self.show(c), '#2b3631' if chosen else SIDE,
+            button(row, label[:14], lambda c=channel: self.show(c), BG if chosen else SIDE,
                    GREEN if chosen else TEXT).pack(side='left', fill='x', expand=True)
             if channel:
                 button(row, 'x', lambda c=channel: self.drop(c), SIDE).pack(side='right')
@@ -647,10 +800,25 @@ class Window:
         if isinstance(item, str):
             log.insert('end', item + '\n')
         else:
-            log.tag_config(item['c'], foreground=item['c'], font=('Segoe UI', self.state.cfg.get('size', 11), 'bold'), spacing1=6)
-            prefix = '' if self.view else f"[{item['p']}] "
+            cfg = self.state.cfg
+            style, color, pill = cfg['names'], item['c'], cfg['names'] == 'Pastilla'
+            name_tag, start = f'{style}{color}', log.index('end-1c')
+            log.tag_config(name_tag, foreground='white' if pill else color, background=color if pill else BG,
+                           font=(cfg['font'], cfg.get('size', 11), 'bold'), spacing1=6)
+            chip, shade = CHIP[item['p']]
+            log.tag_config(chip, foreground='white', background=shade, font=(cfg['font'], 8, 'bold'))
+            photo = item.get('a')
+            if photo:
+                if self.images.get(photo):
+                    log.image_create('end', image=self.images[photo]); log.insert('end', ' ')
+                elif photo not in self.images:
+                    self.images[photo] = ''; self.wanted.put(photo)
+            log.insert('end', f' {chip} ', chip)
+            log.insert('end', ' ')
+            user = item['u'].upper() if style == 'Mayúsculas' else item['u']
             marks = ''.join(f" {SYMBOL[t]}{n or ''}" for t, n in item['b'] if t in SYMBOL)
-            log.insert('end', prefix + item['u'] + marks + '\n', item['c'])
+            log.insert('end', user + marks, name_tag)
+            log.insert('end', '\n')
             for kind, value in item['s']:
                 if kind == 't':
                     log.insert('end', value)
@@ -662,6 +830,7 @@ class Window:
                 else:
                     log.insert('end', '◻')
             log.insert('end', '\n')
+            log.tag_add(f"n{item['n']}", start, 'end-1c')
         if int(log.index('end-1c').split('.')[0]) > 400:
             log.delete('1.0', '60.0')
         log.config(state='disabled'); log.see('end')
@@ -670,6 +839,9 @@ class Window:
         redraw = False
         while not self.state.screen.empty():
             item = self.state.screen.get()
+            if isinstance(item, tuple) and item[0] == 'pin':
+                self.show_pin(item[1])
+                continue
             if isinstance(item, tuple) and item[0] == 'do':
                 item[1]()
                 continue
@@ -697,11 +869,20 @@ class Window:
         speaker = ttk.Combobox(box, values=VOICES, state='readonly', width=30)
         speaker.set(cfg.get('speaker', VOICES[0])); speaker.pack(pady=8)
 
+        looks = {}
+        for key, label, values in (('theme', 'Tema (claro u oscuro)', list(THEMES)), ('font', 'Fuente', FONTS),
+                                   ('names', 'Estilo de nombres', ['Color', 'Pastilla', 'Mayúsculas'])):
+            tk.Label(box, text=label, bg=BG, fg=TEXT).pack(anchor='w')
+            looks[key] = ttk.Combobox(box, values=values, state='readonly', width=30)
+            looks[key].set(cfg[key]); looks[key].pack(pady=(0, 4))
+
         def save():
+            cfg.update({k: v.get() for k, v in looks.items()})
             cfg.update({k: v.get() for k, v in flags.items()}, speaker=speaker.get(), tray=tray.get(),
                        words=words.get())
             startup(bool(auto.get()))
             self.state.save(); box.destroy()
+            self.build(); self.show(self.view)
 
         auto = tk.IntVar(value=startup())
         tray = tk.IntVar(value=cfg.get('tray', 1))
@@ -740,6 +921,7 @@ def main():
     except OSError:
         from tkinter import messagebox
         return messagebox.showerror(APP, f'El puerto {PORT} está ocupado. ¿Ya está abierto?')
+    state.save()
     window = Window(root, state)
     for channel in state.cfg['channels']:
         window.start(channel)
@@ -769,6 +951,8 @@ def main():
     root.mainloop()
     if icon:
         icon.stop()
+    if state.tunnel:
+        state.tunnel.terminate()
     if root.restart:
         import subprocess
         subprocess.Popen([sys.executable, '--actualizado'], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
