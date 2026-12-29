@@ -1,10 +1,10 @@
 """Livelux: chat de Twitch, YouTube y Kick con overlay, ruleta y voz."""
-import asyncio, base64, concurrent.futures, subprocess, webbrowser, ctypes, hashlib, io, http.server, json, math, os, queue, random, re, secrets, socket, ssl
+import asyncio, base64, collections, concurrent.futures, subprocess, webbrowser, ctypes, hashlib, io, http.server, json, math, os, queue, random, re, secrets, socket, ssl
 import sys, tempfile, threading, time, urllib.parse, urllib.request
 import tkinter as tk
 
 APP, AUTHOR, PORT = 'Livelux', 'Luciano-D14', 8720
-VERSION, REPO = '1.1', 'Luciano-D14/Livelux'      # subir VERSION en cada publicación
+VERSION, REPO = '1.2', 'Luciano-D14/Livelux'      # subir VERSION en cada publicación
 BASE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 AGENT = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0 Safari/537.36',
@@ -50,6 +50,7 @@ class State:
         self.lock = threading.RLock()
         self.cfg = {'code': secrets.token_hex(4), 'channels': [], 'layout': dict(LAYOUT),
                     'admin': secrets.token_hex(8), 'theme': 'Oscuro', 'font': 'Segoe UI', 'names': 'Color',
+                    'update': 'Preguntar', 'keys': {k: 'Ctrl+Alt+' + k for k in 'RUSLC'},
                     'muted': [], 'bots': 1, 'cmd': 1, 'words': '', 'voice': 0}
         try:
             with open(os.path.join(DATA, 'config.json'), encoding='utf-8') as f:
@@ -222,6 +223,7 @@ def youtube(state, target, alive):
     version = re.search(r'"INNERTUBE_CLIENT_VERSION":"([^"]+)', page)[1]
     start = page.index('{', page.index('ytInitialData'))
     data, wait = json.JSONDecoder().raw_decode(page[start:])[0], 0
+    del page
     while alive():
         for item in find(data, 'liveChatTextMessageRenderer'):
             parts = []
@@ -491,16 +493,39 @@ KEYS = {'R': 'Girar ruleta', 'U': 'Devolver voz a todos', 'S': 'Saltar mensaje',
         'L': 'Prender/apagar voz', 'C': 'Limpiar chat'}
 
 
-def hotkeys(action):
-    """Ctrl+Alt+tecla funciona aunque el juego tenga el foco (solo Windows)."""
+HOTKEY_THREAD = [0]
+KEY_NAMES = [chr(c) for c in range(65, 91)] + [str(n) for n in range(10)] + [f'F{n}' for n in range(1, 13)]
+
+
+def parse_keys(combo):
+    """'Ctrl+Alt+R' -> (modificadores, tecla virtual), o None si está apagado."""
+    *mods, key = combo.split('+')
+    if key not in KEY_NAMES or (not {'Ctrl', 'Alt'} & set(mods) and len(key) == 1):
+        return None             # una letra sola se la quitaría a todos los programas
+    bits = 0x4000 | sum({'Alt': 1, 'Ctrl': 2, 'Shift': 4}.get(m, 0) for m in set(mods))
+    return bits, (0x6F + int(key[1:])) if len(key) > 1 else ord(key)
+
+
+def hotkeys(state, action):
+    """Atajos globales (solo Windows). El mensaje 0x8000 los vuelve a registrar."""
     from ctypes import wintypes
     user32 = ctypes.windll.user32
-    for key in KEYS:
-        user32.RegisterHotKey(None, ord(key), 0x4003, ord(key))
+    HOTKEY_THREAD[0] = ctypes.windll.kernel32.GetCurrentThreadId()
     msg = wintypes.MSG()
+    order = list(KEYS)
+
+    def register():
+        for number, name in enumerate(order, 1):
+            user32.UnregisterHotKey(None, number)
+            wanted = parse_keys(state.cfg['keys'].get(name, ''))
+            if wanted and not user32.RegisterHotKey(None, number, *wanted):
+                state.screen.put(f'El atajo de "{KEYS[name]}" ya lo usa otro programa.')
+    register()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        if msg.message == 0x0312:
-            action(chr(msg.wParam))
+        if msg.message == 0x8000:
+            register()
+        elif msg.message == 0x0312:
+            action(order[msg.wParam - 1])
 
 
 def startup(enable=None):
@@ -554,30 +579,36 @@ def install(asset):
     os.replace(exe + '.new', exe)
 
 
-def check_update(state, root):
-    found = latest()
-    if not found:
+def check_update(state, root, manual=False):
+    mode = state.cfg['update']
+    if mode == 'Nunca' and not manual:
         return
-    tag, asset = found
+    found = latest()
 
-    def ask():
+    def act():
         from tkinter import messagebox
+        if not found:
+            if manual:
+                messagebox.showinfo(APP, f'No hay una versión más nueva que la {VERSION} (o no hay conexión).')
+            return
+        tag, asset = found
         if not getattr(sys, 'frozen', False):
-            state.screen.put(f'Hay una versión nueva ({tag}) en github.com/{REPO}/releases')
-        elif messagebox.askyesno(APP, f'Hay una versión nueva ({tag}). ¿Actualizar ahora?'):
+            return messagebox.showinfo(APP, f'Hay una versión nueva ({tag}) en github.com/{REPO}/releases')
+        if mode == 'Automática' or messagebox.askyesno(APP, f'Hay una versión nueva ({tag}). ¿Actualizar ahora?'):
             try:
                 install(asset)
             except (OSError, ValueError) as error:
                 return messagebox.showerror(APP, f'No se pudo actualizar: {error}')
             root.restart = True
             root.destroy()
-    state.screen.put(('do', ask))
+    state.screen.put(('do', act))
 
 
 class Window:
     def __init__(self, root, state):
         self.root, self.state, self.view, self.history = root, state, '', []
-        self.images, self.wanted, self.plain = {}, queue.Queue(), False
+        self.images, self.wanted, self.plain = collections.OrderedDict(), queue.Queue(), False
+        self.windows = {}
         threading.Thread(target=self.download, daemon=True).start()
         self.build()
 
@@ -623,8 +654,20 @@ class Window:
         else:
             self.banner.pack_forget()
 
+    def single(self, name, title, **options):
+        """Crea la ventana una sola vez; si ya está abierta, la trae al frente."""
+        box = self.windows.get(name)
+        if box and box.winfo_exists():
+            box.deiconify(); box.lift(); box.focus_force()
+            return None
+        box = self.windows[name] = tk.Toplevel(self.root, bg=BG, **options)
+        box.title(title)
+        return box
+
     def overlay(self):
-        box = tk.Toplevel(self.root, bg=BG, padx=16, pady=12); box.title('Overlay')
+        box = self.single('overlay', 'Overlay', padx=16, pady=12)
+        if not box:
+            return
         code, admin = self.state.cfg['code'], self.state.cfg['admin']
 
         def row(label, url):
@@ -695,20 +738,28 @@ class Window:
         m.add_command(label='📌 Fijar este mensaje', command=lambda: self.pin_here(event))
         m.add_separator()
         for key, label in KEYS.items():
-            m.add_command(label=f'{label}  (Ctrl+Alt+{key})', command=lambda k=key: self.action(k))
+            m.add_command(label=f"{label}  ({self.state.cfg['keys'].get(key) or 'sin atajo'})",
+                          command=lambda k=key: self.action(k))
         m.tk_popup(event.x_root, event.y_root)
 
     def wheel(self):
-        box = tk.Toplevel(self.root, bg=BG); box.title('Ruleta')
+        box = self.single('wheel', 'Ruleta')
+        if not box:
+            return
         canvas = tk.Canvas(box, width=420, height=440, bg=BG, highlightthickness=0); canvas.pack()
         button(box, 'Girar', self.state.roll, GREEN, BG).pack(pady=8)
         colors = ['#9146ff', '#dc3c3c', '#28a05a', '#2878d2', '#cd821e']
+
+        drawn = [None]
 
         def draw():
             if not canvas.winfo_exists():
                 return
             spin = self.state.spin
             names, t = spin['names'], min(1, (time.time() - spin['at']) / 5)
+            if (spin['id'], t) == drawn[0]:
+                return box.after(150, draw)
+            drawn[0] = (spin['id'], t)
             canvas.delete('all')
             if not names:
                 canvas.create_text(210, 220, text='Girá cuando alguien haya escrito', fill=TEXT)
@@ -792,6 +843,17 @@ class Window:
             except Exception:
                 pass
 
+    def picture(self, url):
+        """Imagen compartida: se crea vacía y se llena cuando termina de bajar."""
+        image = self.images.get(url)
+        if image is None:
+            image = self.images[url] = tk.PhotoImage()
+            self.wanted.put(url)
+            while len(self.images) > 120:
+                self.images.popitem(last=False)
+        self.images.move_to_end(url)
+        return image
+
     def write(self, item):
         if isinstance(item, dict) and self.view and item['channel'] != self.view:
             return
@@ -807,12 +869,8 @@ class Window:
                            font=(cfg['font'], cfg.get('size', 11), 'bold'), spacing1=6)
             chip, shade = CHIP[item['p']]
             log.tag_config(chip, foreground='white', background=shade, font=(cfg['font'], 8, 'bold'))
-            photo = item.get('a')
-            if photo:
-                if self.images.get(photo):
-                    log.image_create('end', image=self.images[photo]); log.insert('end', ' ')
-                elif photo not in self.images:
-                    self.images[photo] = ''; self.wanted.put(photo)
+            if item.get('a'):
+                log.image_create('end', image=self.picture(item['a'])); log.insert('end', ' ')
             log.insert('end', f' {chip} ', chip)
             log.insert('end', ' ')
             user = item['u'].upper() if style == 'Mayúsculas' else item['u']
@@ -822,21 +880,15 @@ class Window:
             for kind, value in item['s']:
                 if kind == 't':
                     log.insert('end', value)
-                elif self.images.get(value):
-                    log.image_create('end', image=self.images[value])
-                elif value not in self.images:
-                    self.images[value] = ''          # pedida una sola vez
-                    self.wanted.put(value); log.insert('end', '◻')
                 else:
-                    log.insert('end', '◻')
+                    log.image_create('end', image=self.picture(value))
             log.insert('end', '\n')
             log.tag_add(f"n{item['n']}", start, 'end-1c')
-        if int(log.index('end-1c').split('.')[0]) > 400:
-            log.delete('1.0', '60.0')
+        if int(log.index('end-1c').split('.')[0]) > 200:
+            log.delete('1.0', '50.0')
         log.config(state='disabled'); log.see('end')
 
     def refresh(self):
-        redraw = False
         while not self.state.screen.empty():
             item = self.state.screen.get()
             if isinstance(item, tuple) and item[0] == 'pin':
@@ -847,55 +899,91 @@ class Window:
                 continue
             if isinstance(item, tuple):
                 try:
-                    self.images[item[1]] = tk.PhotoImage(data=item[2]); redraw = True
+                    if item[1] in self.images:
+                        self.images[item[1]].configure(data=item[2])
+                        self.log.see('end')
                 except tk.TclError:
                     pass
                 continue
             self.history = (self.history + [item])[-150:]
             self.write(item)
-        if redraw:
-            self.show(self.view)
         self.root.after(200, self.refresh)
 
     def settings(self):
         from tkinter import ttk
         cfg = self.state.cfg
-        box = tk.Toplevel(self.root, bg=BG, padx=16, pady=12); box.title('Ajustes')
-        flags = {k: tk.IntVar(value=cfg[k]) for k in ('voice', 'bots', 'cmd')}
-        for key, label in (('voice', 'Leer el chat en voz alta'), ('bots', 'Ocultar bots'),
-                           ('cmd', 'Ocultar comandos (!)')):
-            tk.Checkbutton(box, text=label, variable=flags[key], bg=BG, fg=TEXT,
-                           selectcolor=PANEL).pack(anchor='w')
-        speaker = ttk.Combobox(box, values=VOICES, state='readonly', width=30)
-        speaker.set(cfg.get('speaker', VOICES[0])); speaker.pack(pady=8)
+        box = self.single('settings', 'Ajustes', padx=8, pady=8)
+        if not box:
+            return
+        book = ttk.Notebook(box); book.pack(fill='both', expand=True)
+        pages = {}
+        for name in ('General', 'Visual', 'Atajos'):
+            pages[name] = tk.Frame(book, bg=BG, padx=14, pady=10)
+            book.add(pages[name], text=name)
 
-        looks = {}
-        for key, label, values in (('theme', 'Tema (claro u oscuro)', list(THEMES)), ('font', 'Fuente', FONTS),
-                                   ('names', 'Estilo de nombres', ['Color', 'Pastilla', 'Mayúsculas'])):
-            tk.Label(box, text=label, bg=BG, fg=TEXT).pack(anchor='w')
-            looks[key] = ttk.Combobox(box, values=values, state='readonly', width=30)
-            looks[key].set(cfg[key]); looks[key].pack(pady=(0, 4))
+        def label(page, text):
+            tk.Label(pages[page], text=text, bg=BG, fg=TEXT).pack(anchor='w')
+
+        def check(page, parent, text, value):
+            var = tk.IntVar(value=value)
+            tk.Checkbutton(parent or pages[page], text=text, variable=var, bg=BG, fg=TEXT,
+                           selectcolor=PANEL).pack(anchor='w', side='left' if parent else 'top')
+            return var
+
+        def choice(page, text, values, value):
+            label(page, text)
+            combo = ttk.Combobox(pages[page], values=values, state='readonly', width=30)
+            combo.set(value); combo.pack(anchor='w', pady=(0, 6))
+            return combo
+
+        flags = {k: check('General', None, t, cfg[k]) for k, t in (
+            ('voice', 'Leer el chat en voz alta'), ('bots', 'Ocultar bots'), ('cmd', 'Ocultar comandos (!)'))}
+        flags['tray'] = check('General', None, 'Al cerrar, quedar en la bandeja', cfg.get('tray', 1))
+        auto = check('General', None, 'Abrir con Windows', startup())
+        speaker = choice('General', 'Voz', VOICES, cfg.get('speaker', VOICES[0]))
+        label('General', 'Palabras bloqueadas (con comas)')
+        words = tk.Entry(pages['General'], width=34); words.insert(0, cfg['words']); words.pack(anchor='w', pady=(0, 6))
+        update = choice('General', f'Actualizaciones (versión {VERSION})', ['Preguntar', 'Automática', 'Nunca'], cfg['update'])
+        button(pages['General'], 'Buscar actualizaciones', lambda: threading.Thread(
+            target=check_update, args=(self.state, self.root, True), daemon=True).start()).pack(anchor='w')
+
+        looks = {'theme': choice('Visual', 'Tema (claro u oscuro)', list(THEMES), cfg['theme']),
+                 'font': choice('Visual', 'Fuente', FONTS, cfg['font']),
+                 'names': choice('Visual', 'Estilo de nombres', ['Color', 'Pastilla', 'Mayúsculas'], cfg['names'])}
+        size = choice('Visual', 'Tamaño de letra', list(range(9, 29)), cfg.get('size', 11))
+
+        combos = {}
+        for key, text in KEYS.items():
+            label('Atajos', text)
+            row = tk.Frame(pages['Atajos'], bg=BG); row.pack(anchor='w', pady=(0, 6))
+            *mods, main_key = (cfg['keys'].get(key) or '').split('+')
+            boxes = {m: check('Atajos', row, m, int(m in mods)) for m in ('Ctrl', 'Alt', 'Shift')}
+            combo = ttk.Combobox(row, values=['(apagado)'] + KEY_NAMES, state='readonly', width=10)
+            combo.set(main_key or '(apagado)'); combo.pack(side='left', padx=6)
+            combos[key] = boxes, combo
 
         def save():
+            keys = {}
+            for key, (boxes, combo) in combos.items():
+                text = '' if combo.get() == '(apagado)' else '+'.join([m for m in boxes if boxes[m].get()] + [combo.get()])
+                if text and not parse_keys(text):
+                    from tkinter import messagebox
+                    return messagebox.showwarning(APP, f'"{KEYS[key]}": una letra o número necesita Ctrl o Alt.', parent=box)
+                keys[key] = text
+            used = [k for k in keys.values() if k]
+            if len(used) != len(set(used)):
+                from tkinter import messagebox
+                return messagebox.showwarning(APP, 'Hay dos acciones con el mismo atajo.', parent=box)
             cfg.update({k: v.get() for k, v in looks.items()})
-            cfg.update({k: v.get() for k, v in flags.items()}, speaker=speaker.get(), tray=tray.get(),
-                       words=words.get())
+            cfg.update({k: v.get() for k, v in flags.items()}, speaker=speaker.get(), words=words.get(),
+                       update=update.get(), size=int(size.get()), keys=keys)
             startup(bool(auto.get()))
-            self.state.save(); box.destroy()
-            self.build(); self.show(self.view)
-
-        auto = tk.IntVar(value=startup())
-        tray = tk.IntVar(value=cfg.get('tray', 1))
-        for var, label in ((tray, 'Al cerrar, quedar en la bandeja'), (auto, 'Abrir con Windows')):
-            tk.Checkbutton(box, text=label, variable=var, bg=BG, fg=TEXT, selectcolor=PANEL).pack(anchor='w')
-        words = tk.Entry(box, width=34); words.insert(0, cfg['words'])
-        tk.Label(box, text='Palabras bloqueadas (con comas)', bg=BG, fg=TEXT).pack(anchor='w'); words.pack(pady=4)
-
-        button(box, 'Copiar link OBS', lambda: self.copy('/overlay', '127.0.0.1')).pack(fill='x', pady=2)
-        button(box, 'Copiar link celu', lambda: self.copy('/mover', lan_ip())).pack(fill='x', pady=2)
-        tk.Label(box, text='Click derecho en el chat: más opciones y atajos',
-                 bg=BG, fg='#8b949e').pack(pady=6)
-        button(box, 'Guardar', save, GREEN, BG).pack(fill='x')
+            self.state.save()
+            if HOTKEY_THREAD[0]:
+                ctypes.windll.user32.PostThreadMessageW(HOTKEY_THREAD[0], 0x8000, 0, 0)
+            box.destroy()
+            self.images.clear(); self.build(); self.show(self.view)
+        button(box, 'Guardar', save, GREEN, BG).pack(fill='x', pady=(8, 0))
 
 
 def main():
@@ -909,7 +997,7 @@ def main():
     state = State()
     root = tk.Tk()
     root.restart = False
-    root.title(f'{APP} · por {AUTHOR}')
+    root.title(APP)
     root.geometry('720x560')
     root.configure(bg=BG)
     try:
@@ -928,7 +1016,7 @@ def main():
     threading.Thread(target=speak, args=(state,), daemon=True).start()
     if os.name == 'nt':
         threading.Thread(target=hotkeys, daemon=True,
-                         args=(lambda k: state.screen.put(('do', lambda: window.action(k))),)).start()
+                         args=(state, lambda k: state.screen.put(('do', lambda: window.action(k))))).start()
     threading.Thread(target=load_7tv, args=('emote-sets/global',), daemon=True).start()
     try:                                    # ícono en la bandeja
         import pystray
