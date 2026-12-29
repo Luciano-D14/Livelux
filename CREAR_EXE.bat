@@ -1,0 +1,5 @@
+@echo off
+cd /d "%~dp0"
+python -m pip install -q -r requirements.txt pyinstaller
+python -m PyInstaller --onefile --noconsole --name Livelux --icon icono.ico --add-data "overlay.html;." --add-data "icono.ico;." --collect-all curl_cffi --hidden-import pystray._win32 livelux.py
+pause

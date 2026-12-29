@@ -1,0 +1,5 @@
+websocket-client
+curl_cffi
+edge-tts
+pillow
+pystray
